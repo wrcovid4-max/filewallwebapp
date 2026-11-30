@@ -377,6 +377,9 @@ async function importFiles(files) {
   hideToast();
   await refresh();
   await refreshStorageUI();
+  // A newly imported file should reach the shared vault immediately when the
+  // user is already connected, rather than waiting for a separate manual sync.
+  if (sync.isSignedIn()) await sync.syncNow();
   await maybeNudgeBackup();
 }
 
