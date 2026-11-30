@@ -380,6 +380,7 @@ export async function syncNow() {
       if (!isNewer) continue;
 
       let checksum = record.checksum || null;
+      let blobReady = false;
       if (passphrase) {
         try {
           const plain = await store.readFileBlob(record);
@@ -388,13 +389,16 @@ export async function syncNow() {
           await stMod.uploadBytesResumable(path, cipher);
           // Per-record AES-GCM authentication verifies every chunk without buffering the whole file for a digest.
           checksum = null;
+          blobReady = true;
         } catch (err) {
           console.warn('sync: upload failed for', record.id, err);
         }
       } else {
         bytesSkipped++;
       }
-      await setDoc(doc(filesCol, record.id), { ...localDoc, checksum }, { merge: true });
+      await setDoc(doc(filesCol, record.id), {
+        ...localDoc, checksum, status: blobReady ? 'ready' : 'metadata_only',
+      }, { merge: true });
     }
 
     for (const [id, remote] of remoteFiles) {
