@@ -112,10 +112,17 @@ export function currentUid() {
 }
 
 export async function signIn() {
-  await ensureFirebase();
+  const available = await ensureFirebase();
+  if (!available) {
+    setStatus({ state: 'error', message: "Cloud sync isn't configured (see firebase-config.js)" });
+    throw new Error("Cloud sync isn't configured (see firebase-config.js)");
+  }
   const provider = new authMod.GoogleAuthProvider();
   await authMod.signInWithPopup(auth, provider);
   setStatus({ state: 'idle' });
+  // Signing in must trigger the first reconciliation instead of waiting for
+  // the user to discover and press a separate Sync button.
+  await syncNow();
 }
 
 export async function signOut() {
