@@ -14,4 +14,4 @@ jobs:
         with:
           node-version: "22"
       - name: Check sync module syntax
-        run: node --check js/sync.js
+        run: node --input-type=module --check < js/sync.js
