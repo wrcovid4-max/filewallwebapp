@@ -169,22 +169,96 @@ async function deriveSyncKey(passphrase, salt, usages) {
   );
 }
 
-async function encryptForSync(plainBytes, passphrase) {
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const key = await deriveSyncKey(passphrase, salt, ['encrypt']);
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plainBytes));
-  const out = new Uint8Array(salt.length + iv.length + ct.length);
-  out.set(salt, 0); out.set(iv, salt.length); out.set(ct, salt.length + iv.length);
+const SYNC_CHUNK_MAGIC = new TextEncoder().encode('FWIOS002');
+const SYNC_CHUNK_BYTES = 1024 * 1024;
+const SYNC_DATA_RECORD = 1;
+const SYNC_FINAL_RECORD = 0;
+
+function recordAAD(type, index) {
+  const aad = new Uint8Array(9);
+  aad[0] = type;
+  new DataView(aad.buffer).setBigUint64(1, BigInt(index), false);
+  return aad;
+}
+
+function uint32be(value) {
+  const out = new Uint8Array(4);
+  new DataView(out.buffer).setUint32(0, value, false);
   return out;
 }
 
-async function decryptForSync(payload, passphrase) {
-  const salt = payload.slice(0, 16);
-  const iv = payload.slice(16, 28);
-  const ct = payload.slice(28);
+async function encryptForSync(plainBlob, passphrase) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const key = await deriveSyncKey(passphrase, salt, ['encrypt']);
+  const parts = [SYNC_CHUNK_MAGIC, salt];
+  let index = 0;
+  for (let offset = 0; offset < plainBlob.size; offset += SYNC_CHUNK_BYTES) {
+    const clear = new Uint8Array(await plainBlob.slice(offset, offset + SYNC_CHUNK_BYTES).arrayBuffer());
+    const nonce = crypto.getRandomValues(new Uint8Array(12));
+    const encrypted = new Uint8Array(await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv: nonce, additionalData: recordAAD(SYNC_DATA_RECORD, index) }, key, clear,
+    ));
+    const combined = new Uint8Array(nonce.length + encrypted.length);
+    combined.set(nonce); combined.set(encrypted, nonce.length);
+    parts.push(new Uint8Array([SYNC_DATA_RECORD]), uint32be(combined.length), combined);
+    index++;
+  }
+  const nonce = crypto.getRandomValues(new Uint8Array(12));
+  const finalCipher = new Uint8Array(await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: nonce, additionalData: recordAAD(SYNC_FINAL_RECORD, index) }, key, new Uint8Array(),
+  ));
+  const finalCombined = new Uint8Array(nonce.length + finalCipher.length);
+  finalCombined.set(nonce); finalCombined.set(finalCipher, nonce.length);
+  parts.push(new Uint8Array([SYNC_FINAL_RECORD]), uint32be(finalCombined.length), finalCombined);
+  return new Blob(parts, { type: 'application/octet-stream' });
+}
+
+async function decryptForSync(payloadBlob, passphrase) {
+  const header = new Uint8Array(await payloadBlob.slice(0, 8).arrayBuffer());
+  if (new TextDecoder().decode(header) !== 'FWIOS002') {
+    // Backward compatibility with existing [salt][nonce][AES-GCM] blobs.
+    const payload = new Uint8Array(await payloadBlob.arrayBuffer());
+    const salt = payload.slice(0, 16);
+    const iv = payload.slice(16, 28);
+    const ct = payload.slice(28);
+    const key = await deriveSyncKey(passphrase, salt, ['decrypt']);
+    return new Blob([await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ct)]);
+  }
+  const salt = new Uint8Array(await payloadBlob.slice(8, 24).arrayBuffer());
+  if (salt.length !== 16) throw new Error('Sync payload is truncated');
   const key = await deriveSyncKey(passphrase, salt, ['decrypt']);
-  return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ct));
+  const parts = [];
+  let offset = 24;
+  let index = 0;
+  let sawFinal = false;
+  while (!sawFinal) {
+    if (offset + 5 > payloadBlob.size) throw new Error('Sync payload is truncated');
+    const type = new Uint8Array(await payloadBlob.slice(offset, offset + 1).arrayBuffer())[0];
+    const lengthBytes = new Uint8Array(await payloadBlob.slice(offset + 1, offset + 5).arrayBuffer());
+    const length = new DataView(lengthBytes.buffer).getUint32(0, false);
+    offset += 5;
+    if (length < 28 || length > SYNC_CHUNK_BYTES + 64 || offset + length > payloadBlob.size) {
+      throw new Error('Invalid sync chunk length');
+    }
+    const combined = new Uint8Array(await payloadBlob.slice(offset, offset + length).arrayBuffer());
+    offset += length;
+    const nonce = combined.slice(0, 12);
+    const cipher = combined.slice(12);
+    const clear = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: nonce, additionalData: recordAAD(type, index) }, key, cipher,
+    );
+    if (type === SYNC_DATA_RECORD) {
+      if (!clear.byteLength) throw new Error('Invalid empty sync record');
+      parts.push(clear);
+      index++;
+    } else if (type === SYNC_FINAL_RECORD) {
+      if (clear.byteLength || offset !== payloadBlob.size) throw new Error('Invalid final sync record');
+      sawFinal = true;
+    } else {
+      throw new Error('Unknown sync record');
+    }
+  }
+  return new Blob(parts);
 }
 
 // ---------------------------------------------------------------------------
@@ -309,9 +383,9 @@ export async function syncNow() {
       if (passphrase) {
         try {
           const plain = await store.readFileBlob(record);
-          const cipher = await encryptForSync(new Uint8Array(await plain.arrayBuffer()), passphrase);
+          const cipher = await encryptForSync(plain, passphrase);
           const path = stMod.ref(fbStorage, `users/${uid}/files/${record.id}`);
-          await stMod.uploadBytes(path, cipher);
+          await stMod.uploadBytesResumable(path, cipher);
           checksum = await sha256Hex(cipher);
         } catch (err) {
           console.warn('sync: upload failed for', record.id, err);
@@ -333,7 +407,7 @@ export async function syncNow() {
       if (!passphrase) { bytesSkipped++; continue; } // metadata will still show via storage listing next pass once decided; for now skip silently
       try {
         const path = stMod.ref(fbStorage, `users/${uid}/files/${id}`);
-        const cipher = new Uint8Array(await stMod.getBytes(path, 200 * 1024 * 1024));
+        const cipher = await stMod.getBlob(path);
         const plain = await decryptForSync(cipher, passphrase);
         const file = new File([plain], remote.name, { type: remote.mimeType });
         await store.ingestRemoteFile(id, file, fromFileDoc(remote));
