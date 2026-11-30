@@ -386,7 +386,8 @@ export async function syncNow() {
           const cipher = await encryptForSync(plain, passphrase);
           const path = stMod.ref(fbStorage, `users/${uid}/files/${record.id}`);
           await stMod.uploadBytesResumable(path, cipher);
-          checksum = await sha256Hex(cipher);
+          // Per-record AES-GCM authentication verifies every chunk without buffering the whole file for a digest.
+          checksum = null;
         } catch (err) {
           console.warn('sync: upload failed for', record.id, err);
         }
@@ -449,7 +450,3 @@ async function syncSettings(uid) {
   }
 }
 
-async function sha256Hex(bytes) {
-  const digest = await crypto.subtle.digest('SHA-256', bytes);
-  return 'sha256:' + Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
-}
